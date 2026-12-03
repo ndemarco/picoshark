@@ -3,99 +3,117 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// ── LDCN packet limits ────────────────────────────────────────────────────────
+// LDCN is full-duplex over two RS-485 pairs. The host transmits commands on
+// one pair; every node replies on the other, shared pair.
+//
+//   Command: 0xAA, address, command byte, 0-15 data bytes, checksum
+//            checksum = address + command byte + data (0xAA excluded)
+//   Reply:   status byte, 0-N item bytes, checksum
+//            checksum = status byte + item bytes
+//
+// A reply carries no header, address or length. Its extent is found from bus
+// timing: it ends when the reply pair goes quiet or the host starts the next
+// command.
 
-#define LDCN_MAX_DATA_BYTES  15   // Upper nibble of command byte max value
+#define LDCN_MAX_DATA_BYTES  15
 #define LDCN_HEADER_BYTE     0xAAu
+#define LDCN_DEFAULT_BAUD    19200u   // Rate after power-up or Hard Reset
 
-// Packet flags (mirrored into PCAP payload so Wireshark can display them)
+// ── Capture records (Core 0 produces, Core 1 writes them out as PCAP) ─────────
+
+// Longest wire sequence kept in one record. A command is at most 19 bytes. The
+// longest documented reply is 31 bytes, and the vendor's utility provokes
+// undocumented ones of 62 or more.
+#define CAPTURE_MAX_BYTES  128
+
 typedef enum {
-    PKT_FLAG_NONE          = 0x00,
-    PKT_FLAG_BAD_CHECKSUM  = 0x01,
-    PKT_FLAG_INVALID_COUNT = 0x02,
-    PKT_FLAG_TRUNCATED     = 0x04,
-    PKT_FLAG_FRAMING_ERROR = 0x08,
-} packet_flags_t;
+    REC_COMMAND = 0,    // Host → nodes; bytes = one command packet
+    REC_REPLY   = 1,    // Node → host; bytes = one reply
+    REC_DROPPED = 2,    // Sniffer notice; bytes = uint32 LE count of lost records
+} record_type_t;
 
-// ── Parsed packet ─────────────────────────────────────────────────────────────
+typedef enum {
+    REC_FLAG_BAD_CHECKSUM  = 0x01,
+    REC_FLAG_TRUNCATED     = 0x04,  // Command stopped arriving before its checksum
+    REC_FLAG_FRAMING_ERROR = 0x08,  // A byte arrived with a bad stop bit
+    REC_FLAG_OVERLONG      = 0x10,  // Reply exceeded CAPTURE_MAX_BYTES; tail lost
+} record_flags_t;
 
 typedef struct {
-    uint32_t timestamp_us;              // From time_us_32() at header byte
+    uint64_t timestamp_us;              // Since power-on, at the first byte
+    uint8_t  type;                      // record_type_t
     uint8_t  channel;                   // 0 = CH0, 1 = CH1
-    uint8_t  flags;                     // packet_flags_t bitfield
+    uint8_t  flags;                     // record_flags_t bitfield
+    uint8_t  length;                    // Valid bytes in bytes[]
+    uint8_t  bytes[CAPTURE_MAX_BYTES];  // Exactly as seen on the wire
+} capture_record_t;
 
-    uint8_t  address;
-    uint8_t  command;                   // Full command byte
-    uint8_t  cmd_value;                 // command & 0x0F
-    uint8_t  data_count;                // command >> 4
-    uint8_t  data[LDCN_MAX_DATA_BYTES];
-    uint8_t  checksum_rx;
-    uint8_t  checksum_calc;
-    uint8_t  length;                    // Total wire bytes (header..checksum)
-} ldcn_packet_t;
+#define RECORD_QUEUE_SIZE  256  // Must be a power of 2
 
-// ── Parser FSM ────────────────────────────────────────────────────────────────
+// Dequeue one record into *out. Returns false if the queue is empty. Core 1.
+bool record_dequeue(capture_record_t *out);
+
+// Running total of records lost because the queue was full.
+uint32_t records_dropped(void);
+
+// ── Command parser (host-transmit pair) ───────────────────────────────────────
 
 typedef enum {
-    STATE_IDLE,
-    STATE_ADDRESS,
-    STATE_COMMAND,
-    STATE_DATA,
-    STATE_CHECKSUM,
-} parser_state_t;
+    CMD_IDLE,
+    CMD_ADDRESS,
+    CMD_COMMAND,
+    CMD_DATA,
+    CMD_CHECKSUM,
+} command_state_t;
 
 typedef struct {
-    parser_state_t  state;
-    ldcn_packet_t   pkt;
-    uint8_t         data_idx;
-    uint8_t         data_remaining;
-    uint32_t        last_byte_us;   // For timeout detection
+    command_state_t  state;
+    capture_record_t rec;
+    uint8_t          data_remaining;
+    uint64_t         last_byte_us;
+    bool             framing_error_pending;
+} command_parser_t;
 
-    // Statistics
-    uint32_t packets_ok;
-    uint32_t checksum_errors;
-    uint32_t truncated;
-    uint32_t invalid;
-} packet_parser_t;
+void command_parser_init(command_parser_t *p, uint8_t channel);
 
-// ── Inter-core packet queue (Core 0 produces, Core 1 consumes) ────────────────
+// Feed one byte. Returns true if this byte began a new command, which also
+// marks the end of any reply still being collected.
+bool command_parser_byte(command_parser_t *p, uint8_t byte,
+                         uint64_t timestamp_us, bool framing_error);
 
-#define PACKET_QUEUE_SIZE  32   // Must be power of 2
+// Emit a half-received command as truncated once the line has been quiet for
+// 100 ms.
+void command_parser_timeout(command_parser_t *p, uint64_t now_us);
 
-typedef struct {
-    ldcn_packet_t   packets[PACKET_QUEUE_SIZE];
-    volatile uint32_t write_idx;    // Core 0 writer
-    volatile uint32_t read_idx;     // Core 1 reader
-    uint32_t overflow_count;
-} packet_queue_t;
-
-extern packet_queue_t packet_queue;
-
-// ── LDCN baud rate table ──────────────────────────────────────────────────────
+// ── Reply collector (reply pair) ──────────────────────────────────────────────
 
 typedef struct {
-    uint8_t  brd;           // BRD byte sent in Set Baud Rate command
+    bool             active;
+    uint8_t          channel;
+    capture_record_t rec;
+    uint64_t         last_byte_us;
+} reply_collector_t;
+
+void reply_collector_init(reply_collector_t *r, uint8_t channel);
+void reply_collector_byte(reply_collector_t *r, uint8_t byte,
+                          uint64_t timestamp_us, bool framing_error);
+
+// Emit the reply collected so far, if any.
+void reply_collector_flush(reply_collector_t *r);
+
+// Flush once the reply pair has been quiet for three character times plus 1 ms.
+void reply_collector_timeout(reply_collector_t *r, uint64_t now_us, uint32_t baud);
+
+// ── Baud rate tracking ────────────────────────────────────────────────────────
+
+typedef struct {
+    uint8_t  brd;           // Divisor byte carried by Set Baud Rate
     uint32_t baud;
 } baud_entry_t;
 
 extern const baud_entry_t baud_table[];
 extern const int          baud_table_size;
 
-// Current network baud rate (updated on Set Baud Rate detection)
+// Rate the bus is believed to run at. Follows Set Baud Rate and Hard Reset
+// commands sent to a group address.
 extern volatile uint32_t current_baud;
-
-// ── API ───────────────────────────────────────────────────────────────────────
-
-void parser_init(packet_parser_t *p);
-
-// Feed one byte into the parser. channel: 0 or 1.
-// framing_error: set true when the PIO reported a framing error on this byte.
-void parser_process_byte(packet_parser_t *p, uint8_t byte,
-                         uint32_t timestamp_us, uint8_t channel,
-                         bool framing_error);
-
-// Call periodically to detect inter-packet timeout (100 ms).
-void parser_check_timeout(packet_parser_t *p, uint32_t now_us);
-
-// Dequeue one completed packet into *out. Returns false if queue empty.
-bool packet_dequeue(ldcn_packet_t *out);

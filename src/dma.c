@@ -30,8 +30,10 @@ void dma_rx_init(ringbuf_t *rb, uint dma_chan, PIO pio, uint sm) {
         dma_chan,
         &c,
         rb->data,           // Write address (start of ring)
-        &pio->rxf[sm],      // Read address (PIO RX FIFO)
-        UINT32_MAX,         // Run essentially forever
+        // The PIO program shifts right, so each received byte sits in bits
+        // 31:24 of the FIFO word. Read that byte lane, not bits 7:0.
+        (const volatile uint8_t *)&pio->rxf[sm] + 3,
+        UINT32_MAX,         // Longest possible; dma_rx_keepalive() renews it
         true                // Start immediately
     );
 }
@@ -52,4 +54,12 @@ uint8_t ringbuf_read_byte(ringbuf_t *rb) {
     uint8_t byte = rb->data[rb->read_pos];
     rb->read_pos = (rb->read_pos + 1) & RINGBUF_MASK;
     return byte;
+}
+
+void dma_rx_keepalive(const ringbuf_t *rb) {
+    // A transfer cannot run forever: the count is finite. When it runs out,
+    // start another. The write address is left where it stopped, inside the
+    // ring, so capture continues without a gap in the buffer.
+    if (!dma_channel_is_busy(rb->dma_chan))
+        dma_channel_set_trans_count(rb->dma_chan, UINT32_MAX, true);
 }
