@@ -17,7 +17,9 @@ The firmware understands LDCN framing and nothing else. Support for other serial
 
 **Remove resistors R8 and R18** from the Waveshare board before connecting to any bus.
 
-These are 120 Ω termination resistors. Leaving them in place turns the sniffer into an active bus terminator, which changes the bus impedance and can corrupt traffic or damage transceivers. With R8 and R18 removed, input impedance is >10 kΩ — a true passive tap.
+These are 120 Ω termination resistors, one per channel. A tap must not terminate the bus: an LDCN network is already terminated at its ends, and a third 120 Ω load in the middle changes the line impedance and can corrupt traffic.
+
+Confirm the result with a meter. With the board unpowered and nothing plugged into the tap, measure the resistance between A and B on each channel. A reading in the kilohms means the channel is safe to connect. A reading near 120 Ω means a termination resistor is still in circuit.
 
 ### GPIO pin assignments
 
@@ -64,11 +66,13 @@ Three things to get right:
 
 - **Pass all eight pins through.** Pins 7 and 8 are how each node enables the next one during addressing. Break them and the nodes beyond the tap never get an address.
 - **Channel assignment matters.** The firmware reads commands on CH0 and replies on CH1. A reply has no header, address or length of its own, so the pair it arrives on is the only thing that marks it as a reply.
-- **Keep the tap wires short**, a few centimetres, and never plug an LDCN cable into an RJ-45 socket on the RS-485 board itself: its pinout is not LDCN's.
+- **Keep the tap wires short**, a few centimetres.
 
 RS-485 vendors do not agree on which line is "A". If one channel shows a framing error on every packet, swap that channel's A and B wires.
 
-Connecting ground joins the bus's interface ground to the computer's USB ground through the sniffer. If the host reaches the bus through an isolated converter, the sniffer bypasses that isolation for as long as it is attached.
+The board's third terminal on each channel is not a direct ground. It reaches the board's ground through a 1 nF capacitor, which gives the bus a reference for noise without joining the two grounds outright. Connect LDCN ground (pin 2) there. Each bus line also sees the sniffer's 4.7 kΩ bias resistors and the transceiver's input, a light load beside the bus's own termination.
+
+The transceivers cannot transmit by accident. Each one's driver is switched by its transmit line through a transistor, and a pull-up holds that line in the receive state whenever the microcontroller is not driving it, including during reset and while it waits in bootloader mode. The firmware then holds it there deliberately.
 
 ---|---|
 | RS-232 (±12 V) | MAX3232 or similar RS-232 ↔ TTL IC |
@@ -217,7 +221,7 @@ The sniffer can only follow changes it sees. If it is plugged into a bus that ha
 ## Troubleshooting
 
 **No packets captured**
-- Confirm R8 and R18 are removed from the Waveshare board.
+- Confirm R8 and R18 are removed from the Waveshare board, and that A to B reads in the kilohms on each channel.
 - Check wiring polarity — RS-485 A/B are swapped on some cables.
 - If the bus was already running when the sniffer was attached, it may be at a rate the sniffer never saw it change to. Restart the host so the bus is re-initialised from 19200.
 - Check `ldcn.flags` column in Wireshark for framing errors (wrong baud rate symptom).
