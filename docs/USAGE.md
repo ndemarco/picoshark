@@ -1,6 +1,8 @@
 # PicoShark Usage Guide
 
-PicoShark is a passive dual-channel serial sniffer that streams live captures to Wireshark as PCAP over USB. It was built with LDCN (Logosol Distributed Control Network, an RS-485 protocol) as the target, but **the capture layer is generic**: any UART signal can be sniffed as long as appropriate hardware converts each direction of a full-duplex stream to 3.3 V TTL levels the Pico can read. The LDCN Wireshark dissector is an optional protocol-decoding layer on top.
+PicoShark is a passive sniffer for LDCN (Logosol Distributed Control Network), the RS-485 protocol that links a Logosol motion controller to its servo drives and I/O nodes. It listens to both directions of the bus and streams what it hears to Wireshark as a live PCAP capture over USB. It never transmits.
+
+The firmware understands LDCN framing and nothing else. Support for other serial protocols may come later.
 
 ---
 
@@ -21,38 +23,54 @@ These are 120 Ω termination resistors. Leaving them in place turns the sniffer 
 
 | Channel | Function | GPIO |
 |---------|----------|------|
-| CH0     | RX input | GP0  |
-| CH1     | RX input | GP4  |
+| CH0     | RX input | GP1  |
+| CH1     | RX input | GP5  |
 
-TX pins (GP1, GP5) are currently unused in sniffer mode.
+TX pins (GP0, GP4) are never used to transmit. The firmware holds them HIGH (UART idle).
 
-### Wiring for RS-485 / LDCN
+### Wiring for LDCN
 
-Connect the Waveshare RS-485 terminals directly across the bus wires:
+LDCN is full-duplex over two RS-485 pairs. The host transmits commands on one pair, and every node answers on a second, shared pair. Tap each pair with one channel.
+
+LDCN cables are ordinary 8-pin RJ-45 patch leads, so the simplest tap is a pair of RJ-45 jacks wired straight through, with the sniffer bridged across the middle:
 
 ```
-RS-485 bus A ──┬── Waveshare CH0 A
-               └── Waveshare CH1 A
-
-RS-485 bus B ──┬── Waveshare CH0 B
-               └── Waveshare CH1 B
+        Jack 1 (from host)                 Jack 2 (to first node)
+        pin 1 ──────────────────────────── pin 1    +5 V, pass through only
+        pin 2 ───────────┬──────────────── pin 2    ground
+        pin 3 ───────────┼──┬───────────── pin 3    replies +
+        pin 4 ───────────┼──┼──┬────────── pin 4    replies −
+        pin 5 ───────────┼──┼──┼──┬─────── pin 5    commands −
+        pin 6 ───────────┼──┼──┼──┼──┬──── pin 6    commands +
+        pin 7 ───────────┼──┼──┼──┼──┼──── pin 7    address chain
+        pin 8 ───────────┼──┼──┼──┼──┼──── pin 8    address chain
+                         │  │  │  │  │
+                        GND │  │  │  └── CH0 A
+                            │  │  └───── CH0 B
+                            │  └──────── CH1 B
+                            └─────────── CH1 A
 ```
 
-Because LDCN is half-duplex (one direction at a time on a shared pair), both channels see the same signal. Use CH0 and CH1 at two physically separate points on the bus to observe propagation, or wire only CH0 for a single-point tap.
+| RJ-45 pin | LDCN signal | Sniffer terminal |
+|---|---|---|
+| 6 | commands + | CH0 A |
+| 5 | commands − | CH0 B |
+| 3 | replies + | CH1 A |
+| 4 | replies − | CH1 B |
+| 2 | ground | GND |
+| 1, 7, 8 | +5 V, address chain | pass through; do not connect to the sniffer |
 
-### General UART use (non-RS-485)
+Three things to get right:
 
-For any full-duplex UART, tap each direction separately:
+- **Pass all eight pins through.** Pins 7 and 8 are how each node enables the next one during addressing. Break them and the nodes beyond the tap never get an address.
+- **Channel assignment matters.** The firmware reads commands on CH0 and replies on CH1. A reply has no header, address or length of its own, so the pair it arrives on is the only thing that marks it as a reply.
+- **Keep the tap wires short**, a few centimetres, and never plug an LDCN cable into an RJ-45 socket on the RS-485 board itself: its pinout is not LDCN's.
 
-- **CH0 RX (GP0)** ← TX line from device A (after level conversion to 3.3 V TTL)
-- **CH1 RX (GP4)** ← TX line from device B (after level conversion to 3.3 V TTL)
+RS-485 vendors do not agree on which line is "A". If one channel shows a framing error on every packet, swap that channel's A and B wires.
 
-The `channel` field in each captured packet tells you which direction the byte came from.
+Connecting ground joins the bus's interface ground to the computer's USB ground through the sniffer. If the host reaches the bus through an isolated converter, the sniffer bypasses that isolation for as long as it is attached.
 
-**Level conversion examples:**
-
-| Signal level | Conversion method |
-|---|---|
+---|---|
 | RS-232 (±12 V) | MAX3232 or similar RS-232 ↔ TTL IC |
 | 5 V TTL/CMOS | Resistor voltage divider (e.g. 10 kΩ + 20 kΩ) or level-shift IC |
 | 3.3 V TTL | Direct connection |
@@ -110,41 +128,31 @@ Windows: COMx  (check Device Manager)
 
 ## Capturing with Wireshark
 
-### Linux / macOS
+PicoShark ships a small Wireshark capture plugin (an "extcap"). Once installed, the sniffer appears in Wireshark's interface list like a network card: pick it and press start. The plugin opens the serial port correctly, finds the start of the stream, and stamps packets with wall-clock time.
 
-Pipe directly to Wireshark for live capture:
+### Install the capture plugin
+
+The plugin needs Python 3.8 or newer and pyserial (`pip install pyserial`).
+
+| OS | Copy into | Files |
+|----|-----------|-------|
+| Linux / macOS | `~/.local/lib/wireshark/extcap/` | `extcap/picoshark_extcap.py` (keep it executable) |
+| Windows | `%APPDATA%\Wireshark\extcap\` | `extcap/picoshark_extcap.py` and `extcap/picoshark_extcap.bat` |
+
+Wireshark shows the exact folder under **Help → About Wireshark → Folders → Personal Extcap path**. Restart Wireshark, or press **F5** on the start screen, and look for **PicoShark LDCN sniffer**.
+
+The Windows wrapper has not yet been exercised on a real machine; reports are welcome.
+
+### Without the plugin
+
+The sniffer's serial port emits a plain PCAP stream, so standard tools work as long as the port is put into raw mode first. Without that step the terminal layer rewrites bytes and the capture is corrupt.
 
 ```bash
-cat /dev/ttyACM0 | wireshark -k -i -
-```
-
-Save to file instead:
-
-```bash
+stty -F /dev/ttyACM0 raw -echo
 cat /dev/ttyACM0 > capture.pcap
-# open later:
-wireshark capture.pcap
 ```
 
-### Identifying the correct port
-
-```bash
-dmesg | grep ttyACM
-# Look for: cdc_acm ... ttyACM0: USB ACM device
-```
-
-### Windows
-
-Use a named pipe bridge. In PowerShell:
-
-```powershell
-# Identify the COM port in Device Manager first, e.g. COM3
-# Then pipe to Wireshark:
-& "C:\Program Files\Wireshark\Wireshark.exe" -k -i \\.\pipe\picoshark &
-cmd /c "type COM3 > \\.\pipe\picoshark"
-```
-
-Alternatively, capture to a file with a terminal emulator (PuTTY in raw/binary logging mode) and open in Wireshark.
+Timestamps in a capture taken this way count from when the sniffer was powered on.
 
 ---
 
@@ -168,6 +176,21 @@ Copy `dissector/ldcn.lua` from this repository to the appropriate path, then rel
 
 | Filter | Shows |
 |--------|-------|
+| `ldcn` | Everything the sniffer captured |
+| `ldcn.type == 0` | Commands from the host |
+| `ldcn.type == 1` | Replies from nodes |
+| `ldcn.address == 0x01` | Commands sent to address 1 |
+| `ldcn.reply_address == 0x01` | Replies paired with a command to address 1 |
+| `ldcn.code == 0xA` | Set Baud Rate commands |
+| `ldcn.checksum.valid == false` | Checksum errors |
+| `ldcn.flags != 0` | Anything the sniffer flagged (bad checksum, truncated, framing, overlong) |
+| `ldcn.dropped` | Places where the sniffer lost records because the host read too slowly |
+| `ldcn.device contains "servo"` | Traffic to or from identified servo drives |
+| `ldcn.position` | Replies and commands that carry a position |
+
+A reply names neither its sender nor its length, so the dissector follows the conversation: it remembers which status items the host asked each node to send, and what kind of device each node said it is, and reads every reply in that light. Start the capture before the host initialises the bus and everything decodes. Start it mid-session and replies are shown as raw bytes until the host next defines or reads status. The rules are written up in [LDCN_DECODER.md](LDCN_DECODER.md).
+
+--------|-------|
 | `ldcn` | All LDCN packets |
 | `ldcn.channel == 0` | Packets seen on CH0 |
 | `ldcn.channel == 1` | Packets seen on CH1 |
@@ -180,28 +203,14 @@ Copy `dissector/ldcn.lua` from this repository to the appropriate path, then rel
 
 ## Baud rate
 
-The firmware starts at **19200 baud** (LDCN default after reset).
+LDCN nodes start at **19200 baud** after power-up or a Hard Reset, and so does the sniffer. From there it follows the bus:
 
-### Automatic baud-rate tracking (LDCN)
+- A `Set Baud Rate` command moves both channels to the new rate.
+- A `Hard Reset` sent to a group returns both channels to 19200.
 
-When the parser sees a valid LDCN `Set Baud Rate` command (command `0x0A` sent to a group address), it reconfigures both PIO state machines automatically. No intervention required.
+Rates from 9600 to 1.25 Mbit/s are documented by Logosol; the firmware also follows the extra rates the vendor's configuration utility uses, up to 2.5 Mbit/s.
 
-Supported rates:
-
-| BRD byte | Baud rate |
-|----------|-----------|
-| `0x81`   | 9600      |
-| `0x3F`   | 19200     |
-| `0x14`   | 57600     |
-| `0x0A`   | 115200    |
-| `0x27`   | 125000    |
-| `0x0F`   | 312500    |
-| `0x07`   | 625000    |
-| `0x03`   | 1250000   |
-
-### Non-LDCN use
-
-Baud rate is fixed at 19200 unless you change `19200` in `src/main.c` and rebuild. A configuration channel for runtime baud-rate selection is a planned future feature.
+The sniffer can only follow changes it sees. If it is plugged into a bus that has already left 19200, it will capture nothing until the host resets the network. Power the sniffer and start the capture before the host initialises the bus.
 
 ---
 
@@ -210,7 +219,7 @@ Baud rate is fixed at 19200 unless you change `19200` in `src/main.c` and rebuil
 **No packets captured**
 - Confirm R8 and R18 are removed from the Waveshare board.
 - Check wiring polarity — RS-485 A/B are swapped on some cables.
-- Verify baud rate matches the target device (default 19200).
+- If the bus was already running when the sniffer was attached, it may be at a rate the sniffer never saw it change to. Restart the host so the bus is re-initialised from 19200.
 - Check `ldcn.flags` column in Wireshark for framing errors (wrong baud rate symptom).
 
 **Wireshark shows raw bytes / no dissection**
