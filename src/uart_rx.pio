@@ -2,7 +2,7 @@
 ; PicoShark UART RX — 8N1, 8x oversampling, autopush at 8 bits
 ;
 ; One instance per RS-485 channel:
-;   CH0: GP0    CH1: GP4
+;   CH0: GP1    CH1: GP5
 ;
 ; Clock divider is set externally to achieve target baud rate:
 ;   clkdiv = 125_000_000 / (baud * 8)

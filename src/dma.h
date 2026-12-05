@@ -10,7 +10,9 @@
 #define RINGBUF_MASK (RINGBUF_SIZE - 1)
 
 typedef struct {
-    uint8_t  data[RINGBUF_SIZE];
+    // The DMA wraps by masking the low address bits, so the buffer must sit
+    // on a RINGBUF_SIZE boundary.
+    uint8_t  data[RINGBUF_SIZE] __attribute__((aligned(RINGBUF_SIZE)));
     uint32_t read_pos;      // Updated by CPU (Core 0 parser)
     uint      dma_chan;     // Associated DMA channel — used to read write pos
     uint32_t overflow_count;
@@ -27,3 +29,6 @@ uint32_t ringbuf_available(const ringbuf_t *rb);
 
 // Read one byte; caller must ensure available > 0.
 uint8_t ringbuf_read_byte(ringbuf_t *rb);
+
+// Restart the transfer if its byte count has run out. Call from the capture loop.
+void dma_rx_keepalive(const ringbuf_t *rb);

@@ -11,11 +11,25 @@
 
 // ── GPIO pin assignments (Waveshare Pico-2CH-RS485) ───────────────────────────
 //
-//   CH0 RX: GP0    CH0 TX: GP1  (sniffer only — TX pin unused)
-//   CH1 RX: GP4    CH1 TX: GP5  (sniffer only — TX pin unused)
+//   CH0 TX: GP0    CH0 RX: GP1    ← tap the host-transmit pair (commands)
+//   CH1 TX: GP4    CH1 RX: GP5    ← tap the reply pair
+//
+// The sniffer never transmits. The TX pins are held at the UART idle level
+// (HIGH) so the board's transceivers stay out of transmit.
 
-#define CH0_RX_PIN  0
-#define CH1_RX_PIN  4
+#define CH0_TX_PIN  0
+#define CH0_RX_PIN  1
+#define CH1_TX_PIN  4
+#define CH1_RX_PIN  5
+
+#define COMMAND_CHANNEL  0
+#define REPLY_CHANNEL    1
+
+static void hold_tx_idle(uint pin) {
+    gpio_init(pin);
+    gpio_put(pin, 1);
+    gpio_set_dir(pin, GPIO_OUT);
+}
 
 // ── DMA channel assignments ───────────────────────────────────────────────────
 
@@ -28,7 +42,7 @@
 #define SM_CH0     0
 #define SM_CH1     1
 
-// ── Framing error flags (set in IRQ handler, read by parser loop) ─────────────
+// ── Framing error flags (set in IRQ handler, read by capture loop) ────────────
 
 static volatile bool framing_error_ch0 = false;
 static volatile bool framing_error_ch1 = false;
@@ -45,55 +59,60 @@ static void pio_irq_handler(void) {
     }
 }
 
+static bool take_flag(volatile bool *flag) {
+    bool was = *flag;
+    *flag = false;
+    return was;
+}
+
 // ── Baud rate switching ───────────────────────────────────────────────────────
 
-static uint32_t last_baud = 0;
+static uint32_t applied_baud = LDCN_DEFAULT_BAUD;
 
-static void check_baud_switch(void) {
+static void apply_baud_change(void) {
     uint32_t baud = current_baud;
-    if (baud == last_baud)
+    if (baud == applied_baud)
         return;
-    last_baud = baud;
-    // Switch both channels simultaneously
+    applied_baud = baud;
+    // Both pairs always run at the same rate
     uart_rx_set_baud(PIO_INST, SM_CH0, baud);
     uart_rx_set_baud(PIO_INST, SM_CH1, baud);
 }
 
-// ── Core 0: parser loop ───────────────────────────────────────────────────────
+// ── Core 0: capture loop ──────────────────────────────────────────────────────
 
-static packet_parser_t parser_ch0;
-static packet_parser_t parser_ch1;
+static command_parser_t  commands;
+static reply_collector_t replies;
 
-static void parser_loop(void) {
-    uint32_t now;
-
+static void capture_loop(void) {
     while (true) {
-        now = time_us_32();
-
-        // Drain CH0 ring buffer
-        uint32_t avail0 = ringbuf_available(&ringbuf_ch0);
-        for (uint32_t i = 0; i < avail0; i++) {
-            bool fe = framing_error_ch0;
-            framing_error_ch0 = false;
-            uint8_t b = ringbuf_read_byte(&ringbuf_ch0);
-            parser_process_byte(&parser_ch0, b, time_us_32(), 0, fe);
-        }
-
-        // Drain CH1 ring buffer
-        uint32_t avail1 = ringbuf_available(&ringbuf_ch1);
-        for (uint32_t i = 0; i < avail1; i++) {
-            bool fe = framing_error_ch1;
-            framing_error_ch1 = false;
+        // Replies first: a reply always finishes before the host starts the
+        // next command, so this keeps the two in bus order.
+        uint32_t avail = ringbuf_available(&ringbuf_ch1);
+        for (uint32_t i = 0; i < avail; i++) {
             uint8_t b = ringbuf_read_byte(&ringbuf_ch1);
-            parser_process_byte(&parser_ch1, b, time_us_32(), 1, fe);
+            reply_collector_byte(&replies, b, time_us_64(),
+                                 take_flag(&framing_error_ch1));
         }
 
-        // Timeout detection
-        parser_check_timeout(&parser_ch0, now);
-        parser_check_timeout(&parser_ch1, now);
+        avail = ringbuf_available(&ringbuf_ch0);
+        for (uint32_t i = 0; i < avail; i++) {
+            uint8_t b = ringbuf_read_byte(&ringbuf_ch0);
+            bool started = command_parser_byte(&commands, b, time_us_64(),
+                                               take_flag(&framing_error_ch0));
+            // A new command closes whatever reply was still open
+            if (started)
+                reply_collector_flush(&replies);
+        }
 
-        // Apply any baud rate change detected by parser
-        check_baud_switch();
+        uint64_t now = time_us_64();
+        command_parser_timeout(&commands, now);
+        reply_collector_timeout(&replies, now, applied_baud);
+
+        apply_baud_change();
+
+        dma_rx_keepalive(&ringbuf_ch0);
+        dma_rx_keepalive(&ringbuf_ch1);
     }
 }
 
@@ -103,15 +122,18 @@ int main(void) {
     // Clocks & stdlib (sets system clock to 125 MHz)
     stdio_init_all();
 
+    // First thing after boot: park both TX pins at idle
+    hold_tx_idle(CH0_TX_PIN);
+    hold_tx_idle(CH1_TX_PIN);
+
     // Launch Core 1 — runs TinyUSB + PCAP output
     multicore_launch_core1(core1_main);
 
     // Load PIO UART RX program (shared between both state machines)
     uint offset = pio_add_program(PIO_INST, &uart_rx_program);
 
-    // Initialise CH0 and CH1 state machines
-    uart_rx_program_init(PIO_INST, SM_CH0, offset, CH0_RX_PIN, 19200);
-    uart_rx_program_init(PIO_INST, SM_CH1, offset, CH1_RX_PIN, 19200);
+    uart_rx_program_init(PIO_INST, SM_CH0, offset, CH0_RX_PIN, LDCN_DEFAULT_BAUD);
+    uart_rx_program_init(PIO_INST, SM_CH1, offset, CH1_RX_PIN, LDCN_DEFAULT_BAUD);
 
     // Enable PIO IRQ for framing error detection
     // irq 0 rel on SM0 → PIO IRQ0, on SM1 → PIO IRQ1
@@ -124,12 +146,9 @@ int main(void) {
     dma_rx_init(&ringbuf_ch0, DMA_CH0, PIO_INST, SM_CH0);
     dma_rx_init(&ringbuf_ch1, DMA_CH1, PIO_INST, SM_CH1);
 
-    // Initialise parsers
-    parser_init(&parser_ch0);
-    parser_init(&parser_ch1);
+    command_parser_init(&commands, COMMAND_CHANNEL);
+    reply_collector_init(&replies, REPLY_CHANNEL);
 
-    last_baud = 19200;
-
-    // Core 0 runs the parser loop forever
-    parser_loop();
+    // Core 0 runs the capture loop forever
+    capture_loop();
 }

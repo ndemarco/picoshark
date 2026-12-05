@@ -35,94 +35,91 @@ static const pcap_global_hdr_t global_hdr = {
     .network   = 147,
 };
 
-// ── Timestamp helper ──────────────────────────────────────────────────────────
-//
-// time_us_32() wraps every ~71 min. We track wraps to produce a monotonic
-// 64-bit value, then split into seconds + microseconds for PCAP.
-// Timestamps are relative to device power-on (epoch offset = 0).
-
-static uint32_t last_us32 = 0;
-static uint32_t wrap_count = 0;
-
-static void ts_to_pcap(uint32_t ts_us, uint32_t *sec_out, uint32_t *usec_out) {
-    if (ts_us < last_us32)
-        wrap_count++;
-    last_us32 = ts_us;
-
-    uint64_t total = ((uint64_t)wrap_count << 32) | ts_us;
-    *sec_out  = (uint32_t)(total / 1000000u);
-    *usec_out = (uint32_t)(total % 1000000u);
-}
-
 // ── PCAP record emission ──────────────────────────────────────────────────────
+//
+// Each PCAP packet carries one capture record:
+//
+//   byte 0   record type   (record_type_t)
+//   byte 1   channel       (0 or 1)
+//   byte 2   flags         (record_flags_t)
+//   byte 3…  bytes exactly as seen on the wire
+//
+// Timestamps count from sniffer power-on.
 
-// Buffer large enough for header + metadata + max LDCN packet
-// 16 (pcap hdr) + 2 (channel+flags) + 19 (max LDCN) = 37 bytes
-#define PCAP_BUF_SIZE 64
+#define RECORD_META_BYTES  3
+#define PCAP_RECORD_MAX    (sizeof(pcap_pkt_hdr_t) + RECORD_META_BYTES + CAPTURE_MAX_BYTES)
 
 static void send_bytes(const uint8_t *data, uint32_t len) {
-    // Spin until CDC is available; packets are dropped only if queue overflows
     while (len > 0) {
         uint32_t sent = tud_cdc_write(data, len);
         data += sent;
         len  -= sent;
         if (len > 0)
-            tud_task();  // Let TinyUSB process to make room
+            tud_task();  // Let TinyUSB make room
     }
 }
 
-static void emit_pcap_record(const ldcn_packet_t *pkt) {
-    uint8_t  buf[PCAP_BUF_SIZE];
+static void emit_pcap_record(const capture_record_t *rec) {
+    uint8_t  buf[PCAP_RECORD_MAX];
     uint32_t offset = 0;
+    uint32_t payload = RECORD_META_BYTES + rec->length;
 
-    // PicoShark payload = channel(1) + flags(1) + LDCN wire bytes
-    // LDCN wire bytes = 0xAA + address + command + data[0..n] + checksum
-    uint32_t ldcn_len = 4u + pkt->data_count;  // header+addr+cmd+data+cksum
-    uint32_t payload  = 2u + ldcn_len;
+    pcap_pkt_hdr_t hdr = {
+        .ts_sec   = (uint32_t)(rec->timestamp_us / 1000000u),
+        .ts_usec  = (uint32_t)(rec->timestamp_us % 1000000u),
+        .incl_len = payload,
+        .orig_len = payload,
+    };
+    memcpy(buf, &hdr, sizeof(hdr));
+    offset += sizeof(hdr);
 
-    // PCAP packet header — avoid unaligned pointer warnings by staging through locals
-    uint32_t ts_sec, ts_usec;
-    ts_to_pcap(pkt->timestamp_us, &ts_sec, &ts_usec);
-    pcap_pkt_hdr_t hdr_val = { ts_sec, ts_usec, payload, payload };
-    memcpy(buf + offset, &hdr_val, sizeof(hdr_val));
-    offset += sizeof(pcap_pkt_hdr_t);
-
-    // PicoShark metadata
-    buf[offset++] = pkt->channel;
-    buf[offset++] = pkt->flags;
-
-    // LDCN packet bytes
-    buf[offset++] = 0xAA;               // Header
-    buf[offset++] = pkt->address;
-    buf[offset++] = pkt->command;
-    for (int i = 0; i < pkt->data_count; i++)
-        buf[offset++] = pkt->data[i];
-    buf[offset++] = pkt->checksum_rx;
+    buf[offset++] = rec->type;
+    buf[offset++] = rec->channel;
+    buf[offset++] = rec->flags;
+    memcpy(buf + offset, rec->bytes, rec->length);
+    offset += rec->length;
 
     send_bytes(buf, offset);
 }
 
-// ── Flush policy ──────────────────────────────────────────────────────────────
+// ── Loss reporting ────────────────────────────────────────────────────────────
 //
-// Flushing after every packet maximises Wireshark responsiveness but increases
-// USB overhead. Flush every 8 packets or every 20 ms, whichever comes first.
+// When the host reads too slowly the record queue fills and Core 0 discards
+// records. Say so in the capture itself, so a gap is never mistaken for a
+// quiet bus.
 
-static uint32_t since_flush = 0;
-static uint32_t last_flush_ms = 0;
+static uint32_t dropped_reported = 0;
 
-static void maybe_flush(void) {
-    since_flush++;
-    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-    if (since_flush >= 8 || (now_ms - last_flush_ms) >= 20) {
-        tud_cdc_write_flush();
-        since_flush   = 0;
-        last_flush_ms = now_ms;
-    }
+static void report_drops(void) {
+    uint32_t total = records_dropped();
+    uint32_t lost  = total - dropped_reported;
+    if (lost == 0)
+        return;
+    dropped_reported = total;
+
+    capture_record_t notice = {
+        .timestamp_us = time_us_64(),
+        .type         = REC_DROPPED,
+        .length       = sizeof(lost),
+    };
+    memcpy(notice.bytes, &lost, sizeof(lost));
+    emit_pcap_record(&notice);
 }
 
 // ── USB lifecycle ─────────────────────────────────────────────────────────────
 
-static bool header_sent = false;
+static bool     header_sent = false;
+static bool     restart_requested = false;
+static bool     unflushed = false;
+static uint64_t last_flush_us = 0;
+
+// Throw away records captured while nobody was listening, so a new capture
+// starts with fresh traffic instead of whatever filled the queue earlier.
+static void discard_queued_records(void) {
+    capture_record_t rec;
+    while (record_dequeue(&rec)) {}
+    dropped_reported = records_dropped();
+}
 
 static void send_global_header(void) {
     send_bytes((const uint8_t *)&global_hdr, sizeof(global_hdr));
@@ -139,22 +136,43 @@ void usb_task(void) {
 
     if (!tud_cdc_connected()) {
         header_sent = false;
+        discard_queued_records();
         return;
+    }
+
+    if (restart_requested) {
+        restart_requested = false;
+        tud_cdc_write_clear();
+        discard_queued_records();
+        header_sent = false;
     }
 
     if (!header_sent)
         send_global_header();
 
-    ldcn_packet_t pkt;
-    while (packet_dequeue(&pkt)) {
-        if (tud_cdc_write_available() >= PCAP_BUF_SIZE)
-            emit_pcap_record(&pkt);
-        // else: drop — CDC TX buffer full, host not reading fast enough
-        maybe_flush();
+    // Only take a record off the queue when there is room to send it whole.
+    // If the host stalls, records wait in the queue; if it stalls for long,
+    // the queue overflows and the loss is counted and reported.
+    capture_record_t rec;
+    while (tud_cdc_write_available() >= 2 * PCAP_RECORD_MAX) {
+        report_drops();
+        if (!record_dequeue(&rec))
+            break;
+        emit_pcap_record(&rec);
+        unflushed = true;
+    }
+
+    // TinyUSB sends full USB packets on its own. Push out a partial one after
+    // 2 ms so the tail of a burst reaches Wireshark promptly.
+    uint64_t now = time_us_64();
+    if (unflushed && (now - last_flush_us) >= 2000u) {
+        tud_cdc_write_flush();
+        unflushed     = false;
+        last_flush_us = now;
     }
 }
 
-// Invoked by TinyUSB when DTR changes (terminal opens/closes)
+// Invoked by TinyUSB when DTR changes (the host opens or closes the port)
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
     (void)itf; (void)rts;
     if (dtr) {
@@ -163,12 +181,18 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
     }
 }
 
-// Drain any bytes the host sends (we don't use them yet)
+// Host → device control. A single 'S' byte asks for a fresh capture stream:
+// pending output is discarded and the PCAP global header is sent again, so the
+// host knows exactly where the stream begins. All other bytes are ignored.
 void tud_cdc_rx_cb(uint8_t itf) {
     (void)itf;
-    uint8_t discard[64];
-    while (tud_cdc_available())
-        tud_cdc_read(discard, sizeof(discard));
+    uint8_t buf[64];
+    while (tud_cdc_available()) {
+        uint32_t n = tud_cdc_read(buf, sizeof(buf));
+        for (uint32_t i = 0; i < n; i++)
+            if (buf[i] == 'S')
+                restart_requested = true;
+    }
 }
 
 void core1_main(void) {
